@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  integration-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      PG_USERNAME: ${{ secrets.PG_USERNAME }}
+      PG_PASSWORD: ${{ secrets.PG_PASSWORD }}
+      PG_DB_NAME: ${{ secrets.PG_DB_NAME }}
+      PATH_TO_GCP_KEY: ${{ github.workspace }}/gcp-key.json
+      BQ_TABLE_SUFFIX: _it
+      KAFKA_GROUP_ID: consumer_ci
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Write GCP service account key
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: printf '%s' "$GCP_SA_KEY" > "$PATH_TO_GCP_KEY"
+
+      # 1. docker compose up -d
+      - name: Start services
+        run: docker compose up -d
+
+      - name: Wait for Postgres
+        run: |
+          for i in $(seq 1 60); do
+            docker exec postgres pg_isready -U "$PG_USERNAME" -d "$PG_DB_NAME" && exit 0
+            sleep 2
+          done
+          echo "Postgres not ready"; exit 1
+
+      - name: Wait for Kafka Connect
+        run: |
+          for i in $(seq 1 90); do
+            curl -sf http://localhost:8083/connectors && exit 0
+            sleep 2
+          done
+          echo "Kafka Connect not ready"; exit 1
+
+      # 2. python -m src.kfk.initialize
+      - name: Initialize table, publication and Debezium connector
+        run: |
+          uv run python -m src.kfk.initialize
+          state=$(curl -s http://localhost:8083/connectors/pg-cdc-v2/status | jq -r '.connector.state')
+          echo "connector state: $state"
+          [ "$state" = "RUNNING" ]
+
+      # The users table starts empty, so Debezium hasn't created the topic yet.
+      # Create it up front so the consumer can subscribe right away
+      # (otherwise librdkafka only re-checks for it every 5 minutes).
+      - name: Create CDC topic
+        run: |
+          docker exec kafka1 kafka-topics --bootstrap-server kafka1:29092 \
+            --create --if-not-exists --topic pg.public.users \
+            --partitions 3 --replication-factor 3
+
+      # 3. BQ_TABLE_SUFFIX="_it" python -m src.kfk.consumer  (in background)
+      - name: Start consumer
+        run: |
+          nohup uv run python -m src.kfk.consumer > consumer.log 2>&1 &
+          echo $! > consumer.pid
+          for i in $(seq 1 30); do
+            grep -q "Consumer start listening" consumer.log && exit 0
+            kill -0 "$(cat consumer.pid)" || { cat consumer.log; exit 1; }
+            sleep 2
+          done
+          cat consumer.log; echo "Consumer did not start"; exit 1
+
+      # 4. pytest tests/pgdb
+      - name: Test pgdb
+        run: uv run pytest tests/pgdb -v
+
+      # 5. pytest tests/kfk
+      - name: Test kfk
+        run: uv run pytest tests/kfk -v -s
+
+      - name: Consumer logs
+        if: always()
+        run: cat consumer.log || true
+
+      - name: Docker logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Tear down
+        if: always()
+        run: |
+          [ -f consumer.pid ] && kill "$(cat consumer.pid)" || true
+          docker compose down -v
+          rm -f "$PATH_TO_GCP_KEY"

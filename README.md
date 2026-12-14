@@ -25,7 +25,7 @@
     
     In production env: `python -m src.kfk.consumer`
 
-    During integration test: `Q_TABLE_SUFFIX="_it" python -m src.kfk.consumer`
+    During integration test: `BQ_TABLE_SUFFIX="_it" python -m src.kfk.consumer`
 
 
 <br>
