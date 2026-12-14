@@ -1,0 +1,25 @@
+[project]
+name = "ecom-postgres-cdc-kafka"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "confluent-kafka>=2.16.2",
+    "google-cloud-bigquery>=3.47.1",
+    "pandas>=3.1.2",
+    "psycopg2-binary>=2.9.13",
+    "pyarrow>=26.0.1",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+    "sqlalchemy>=2.1.10",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
