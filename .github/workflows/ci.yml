@@ -82,11 +82,15 @@ jobs:
           done
           cat consumer.log; echo "Consumer did not start"; exit 1
 
-      # 4. pytest tests/pgdb
+      # 4. pytest tests/api
+      - name: Test pgdb
+        run: uv run pytest tests/api -v
+
+      # 5. pytest tests/pgdb
       - name: Test pgdb
         run: uv run pytest tests/pgdb -v
 
-      # 5. pytest tests/kfk
+      # 6. pytest tests/kfk
       - name: Test kfk
         run: uv run pytest tests/kfk -v -s
 
