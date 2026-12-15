@@ -1,6 +1,8 @@
 # E-commerce Postgres CDC → Kafka → BigQuery
 
-A change data capture (CDC) pipeline that streams every change to an e-commerce `users` table in PostgreSQL through Kafka and into BigQuery, where the current state of the table is rebuilt.
+A change data capture (CDC) pipeline that streams every change to an e-commerce `users` table in PostgreSQL through Kafka and into BigQuery, where a silver table mirrors the Postgres transactional table.
+
+<br>
 
 ## 1. Introduction
 
@@ -12,14 +14,14 @@ Analytics teams often need an up-to-date copy of an operational database without
 - **A full audit trail.** Every raw change event is stored in BigQuery, so history is never lost.
 - **A clean, query-ready table.** The consumer replays the events into a "silver" table that mirrors the current state of the source, with soft deletes (`deleted_at`) instead of hard deletes.
 
-### What it does
+### Infrastructure
 
 | Component | Role |
 |---|---|
-| **PostgreSQL 16** | Source database holding the `users` table (`wal_level=logical`). |
+| **PostgreSQL 16** | Source database holding the `users` table. |
 | **Debezium Connect 2.7** | Reads the WAL through the `dbz_pub` publication and publishes change events to the Kafka topic `pg.public.users`. |
 | **Kafka (3 brokers, KRaft mode)** | Stores the change events: 3 partitions, replication factor 3, `min.insync.replicas=2`. |
-| **Python consumer** ([src/kfk/consumer.py](src/kfk/consumer.py)) | Reads events in batches, writes them to BigQuery and rebuilds the silver table. Failed messages go to a dead letter queue (DLQ) topic. |
+| **Python consumer** ([src/kfk/consumer.py](src/kfk/consumer.py)) | Reads events in batches, writes them to BigQuery and applies each change to the 'silver' table, so it mirrors the postgres transactional table. Failed messages go to a dead letter queue (DLQ) topic. |
 | **BigQuery** | Destination: the `users_raw` (bronze) and `users_silver` tables in the `kafka_users` dataset. |
 | **pgAdmin / Kafka UI** | Web UIs for checking Postgres and Kafka during development. |
 
@@ -27,61 +29,56 @@ Analytics teams often need an up-to-date copy of an operational database without
 
 ```
 src/
-├── api/get_data.py            # HTTP helper that fetches fake user data from API_URL
+├── api/get_data.py            # HTTP helper that fetches fake user data from api
 ├── pgdb/                      # Postgres layer (SQLAlchemy)
-│   ├── connection.py          # Engine (localhost:5435)
-│   ├── metadata.py, table.py  # Shared MetaData + `users` table definition
-│   └── crud/                  # create / read / update / delete helpers
+│   ├── connection.py               # Engine
+│   ├── metadata.py                 # Shared MetaData
+│   ├── table.py                    # `users` table definition
+│   └── crud/                       # create / read / update / delete helpers
 └── kfk/                       # Kafka + BigQuery layer
-    ├── initialize.py          # Creates table, publication and Debezium connector
-    ├── consumer.py            # Kafka → BigQuery consumer
-    ├── cdc_actions.py         # Script that generates insert/update/delete changes
-    ├── bq/bq_client.py        # BigQuery client from a service account key
-    └── helper_fn/             # Message (de)serialization, timestamp conversion, silver-table restore
+    ├── initialize.py               # Creates table, publication and Debezium connector
+    ├── consumer.py                 # Kafka → BigQuery consumer
+    ├── bq/bq_client.py             # BigQuery client from a service account key
+    └── helper_fn/                  # Message (de)serialization, timestamp conversion, silver-table restore
 tests/
-├── pgdb/                      # CRUD tests against Postgres
-└── kfk/
-    ├── helper_fn/             # Unit tests
-    └── integration/           # End-to-end Postgres → Kafka → BigQuery tests
+├── pgdb/                      # pytests against Postgres CRUD
+└── kfk/                       # pytests against Kafka
+    ├── helper_fn/                  # Unit tests
+    └── integration/                # End-to-end Postgres → Kafka → BigQuery tests
 ```
+
+<br>
 
 ## 2. Data pipeline flow
 
 ```mermaid
 flowchart LR
-    A[Fake user API] -->|cdc_actions.py| B[(Postgres<br/>users)]
-    B -->|WAL / pgoutput<br/>publication dbz_pub| C[Debezium<br/>Connect]
-    C -->|topic pg.public.users| D[[Kafka cluster<br/>3 brokers]]
-    D --> E[Python consumer]
-    E -->|load raw events| F[(BigQuery<br/>users_raw)]
-    E -->|restore state| G[(BigQuery<br/>users_silver)]
-    E -.->|failed after 3 retries| H[[pg.public.users_dlq]]
+    A[User API] --> B[(Postgres<br/>'users' table)]
+    B --> C[Debezium<br/>Connect]
+    C -->|cdc events<br>`insert`<br>`update`<br>`delete`| D[[Kafka topic<br/>'pg.public.users']]
+    D --> E[Python<br>consumer]
+    E -->|load raw cdc events| F[(BigQuery table<br/>'users_raw')]
+    E -->|restore 'users' table| G[(BigQuery table<br/>'users_silver')]
+    E -.->|failed after 3 retries| H[[topic<br>'pg.public.users_dlq']]
 ```
 
 ### Step by step
 
-1. **A change happens in Postgres.** Rows in `users` are inserted, updated or deleted (by the app, by [cdc_actions.py](src/kfk/cdc_actions.py), or by the tests). The table uses `REPLICA IDENTITY FULL`, so update and delete events carry the full "before" row.
-2. **Debezium captures it.** The `pg-cdc-v2` connector reads the change from the WAL and publishes a JSON event to `pg.public.users`. The message key is the `user_id`, so all changes to one user land in the same partition, in order.
-3. **The consumer polls Kafka.** For each message it extracts the topic, partition, offset, operation (`op`), `user_id` and event time (`ts_ms`, converted to Taipei time), and adds a row to an in-memory batch.
-4. **Batches are flushed** when the batch reaches 5 messages or 20 seconds pass with data waiting. A flush:
-   1. Loads the batch into **`users_raw`**, one row per event with the full payload as JSON (bronze layer).
-   2. Rebuilds **`users_silver`** (silver layer):
-      - `r` (snapshot read) / `c` (create): appends the new row.
-      - `d` (delete): loads deleted IDs into `users_staging_del`, then a `MERGE` sets `deleted_at` (soft delete).
-      - `u` (update): loads the new values into `users_staging_upd`, then a `MERGE` updates the matching row.
+1. **A change happens in Postgres.** Rows in `users` are inserted, updated or deleted.
+2. **Debezium captures the change.** The `pg-cdc-v2` connector reads the change from the WAL and publishes a JSON event to Kafka topic `pg.public.users`. The message key is the `user_id`, so all changes to one user land in the same partition, in order.
+3. **The consumer polls Kafka.** For each message it extracts the topic, partition, offset, cdc operation, user_id and event time, and adds a row to an in-memory batch.
+4. **Batches are flushed** when the batch reaches **5 messages** or **20 seconds pass with data waiting**. A flush:
+   1. Loads the batch into **`users_raw`**, one row per Kafka event with the full payload as JSON (bronze layer).
+   2. Applies the changes to **`users_silver`** (silver layer), which mirrors the transactional `users` postgers table:
+      - CDC operation `r` (snapshot read) / `c` (create): appends new rows.
+      - CDC operation `d` (delete): loads deleted IDs into `users_staging_del`, then a `MERGE` sets `deleted_at` (soft delete).
+      - CDC operation `u` (update): loads the new values into `users_staging_upd`, then a `MERGE` updates the matching row.
    3. Commits the Kafka offsets manually. Offsets are committed only after BigQuery has the data, so delivery is at-least-once.
 5. **Error handling.** A message that cannot be processed is sent to `pg.public.users_dlq`, with its original topic, partition, offset, timestamp, key and operation in the message headers.
 6. **Graceful shutdown.** On `SIGINT` / `SIGTERM` the consumer stops polling, flushes what is left in the batch, commits and closes.
 
-Debezium converts Postgres types on the way. The helpers in [msg_ts_convert.py](src/kfk/helper_fn/msg_ts_convert.py) convert them back:
 
-| Postgres type | Debezium encoding | Converted with |
-|---|---|---|
-| `DATE` | days since 1970-01-01 | `days_to_date` |
-| `TIMESTAMP` | microseconds since epoch | `micros_to_datetime` |
-| event time `ts_ms` | milliseconds since epoch (UTC) | `epoch_ms_to_taipei_datetime` |
-
-#### Debezium operation types
+### Debezium CDC operation types
 
 | op | Operation | Meaning |
 |----|-----------|---------|
@@ -89,91 +86,132 @@ Debezium converts Postgres types on the way. The helpers in [msg_ts_convert.py](
 | `u` | Update | An existing row was updated (UPDATE) |
 | `d` | Delete | An existing row was deleted (DELETE) |
 | `r` | Read | An existing row was read during the initial snapshot |
-| `t` | Truncate | A table was truncated (TRUNCATE) |
 
 ### BigQuery tables
 
-Every table name takes the `BQ_TABLE_SUFFIX` environment variable as a suffix. With `BQ_TABLE_SUFFIX=_it`, tests write to `users_raw_it`, `users_silver_it`, and so on, and production data is not touched.
+All tables are in the `faker-ecom-project.kafka_users` dataset. 
 
-| Table | Contents |
-|---|---|
-| `users_raw` | One row per Kafka message: `msg_topic`, `msg_partition`, `msg_offset`, `created_at`, `operation`, `user_id`, `payload` |
-| `users_silver` | Current state of each user: `user_id`, `name`, `email`, `gender`, `birth_date`, `joined_at`, `membership`, `created_at`, `deleted_at` |
-| `users_staging_del` / `users_staging_upd` | Temporary staging tables for the `MERGE` statements, replaced on every flush |
+The consumer adds the value of the `BQ_TABLE_SUFFIX` environment variable to the end of every table name, so production and test data go to different BigQuery tables:
+
+| Environment | `BQ_TABLE_SUFFIX` | BigQuery tables the consumer writes to |
+|---|---|---|
+| Production | not set (default `""`) | `users_raw`, `users_silver`, `users_staging_del`, `users_staging_upd` |
+| Tests (CI) | `_it` | `users_raw_it`, `users_silver_it`, `users_staging_del_it`, `users_staging_upd_it` |
+
+The schemas below use the production table names.
+
+#### `users_raw` (bronze)
+
+One row per Kafka message.
+
+| Field | Type | Mode | Description |
+|---|---|---|---|
+| `msg_topic` | STRING | REQUIRED | Kafka topic |
+| `msg_partition` | INT64 | REQUIRED | Kafka partition |
+| `msg_offset` | INT64 | REQUIRED | Kafka offset |
+| `created_at` | STRING | REQUIRED | Event time (`ts_ms`, Taipei time) |
+| `operation` | STRING | REQUIRED | Debezium `op`: `c`, `u`, `d` or `r` |
+| `user_id` | STRING | REQUIRED | ID of the changed user |
+| `payload` | STRING | REQUIRED | Full Debezium payload as JSON |
+
+#### `users_silver` (silver)
+
+One row per user, mirroring the Postgres `users` table.
+
+| Field | Type | Mode | Description |
+|---|---|---|---|
+| `user_id` | STRING | REQUIRED | User ID |
+| `name` | STRING | REQUIRED | |
+| `email` | STRING | REQUIRED | |
+| `gender` | STRING | REQUIRED | |
+| `birth_date` | DATE | REQUIRED | |
+| `joined_at` | DATETIME | REQUIRED | `created_at` of the row in Postgres |
+| `membership` | STRING | REQUIRED | |
+| `created_at` | DATETIME | REQUIRED | Event time of the `c` (insert) or `r` (snapshot) event |
+| `deleted_at` | DATETIME | NULLABLE | Event time of the delete; `NULL` if the user still exists |
+
+#### `users_staging_del` (staging)
+
+Holds the deleted users of one flush for the delete operation. Replaced on every flush.
+
+| Field | Type | Mode | Description |
+|---|---|---|---|
+| `user_id` | STRING | NULLABLE | ID of the deleted user |
+| `deleted_at` | DATETIME | NULLABLE | Event time of the delete |
+
+#### `users_staging_upd` (staging)
+
+Holds the updated users of one flush for the update operation. Replaced on every flush.
+
+| Field | Type | Mode | Description |
+|---|---|---|---|
+| `user_id` | STRING | NULLABLE | ID of the updated user |
+| `name` | STRING | NULLABLE | |
+| `email` | STRING | NULLABLE | |
+| `gender` | STRING | NULLABLE | |
+| `birth_date` | DATE | NULLABLE | |
+| `joined_at` | DATETIME | NULLABLE | `created_at` of the row in Postgres |
+| `membership` | STRING | NULLABLE | |
+
+<br>
 
 ## 3. Tests
 
-Tests use `pytest`. The configuration is in [pyproject.toml](pyproject.toml).
+Tests use `pytest`.
 
 | Suite | Type | Needs | What it checks |
 |---|---|---|---|
-| [tests/kfk/helper_fn/test_msg_de_serialize.py](tests/kfk/helper_fn/test_msg_de_serialize.py) | Unit | Nothing | JSON ↔ bytes encoding and decoding: round trips, non-ASCII text, invalid JSON or UTF-8, `None` (Kafka tombstone) messages. |
-| [tests/kfk/helper_fn/test_msg_ts_convert.py](tests/kfk/helper_fn/test_msg_ts_convert.py) | Unit | Nothing | Conversion of Debezium dates and timestamps: epoch edges, negative values, leap days, microsecond precision, UTC → Taipei time zone. |
-| [tests/pgdb/test_crud.py](tests/pgdb/test_crud.py) | Integration | Postgres | Insert (single and multiple rows), update only matching rows, delete only matching rows or nothing, select all / filtered / random. Uses a temporary `test_user_crud` table that is created and dropped for each test ([conftest.py](tests/pgdb/conftest.py)), so the real `users` table is never touched. |
-| [tests/kfk/integration/test_kafka_to_bq.py](tests/kfk/integration/test_kafka_to_bq.py) | End-to-end | Full stack, running consumer, BigQuery | Writes to Postgres, then polls `users_silver_it` until the change appears (up to 120 s): **insert** creates a row with correct types and `deleted_at = NULL`; **delete** sets `deleted_at`; **update** changes `name`, `email` and `membership`. |
+| [tests/pgdb/test_crud.py](tests/pgdb/test_crud.py) | Integration | Postgres | The CRUD helpers in [src/pgdb/crud/](src/pgdb/crud/):<br>• **Insert** adds one row or several rows<br>• **Update** changes only the matching row and only the given columns<br>• **Delete** removes only the matching row, and removes nothing when no row matches<br>• **Select all** returns every row as a dict, or `[]` for an empty table<br>• **Select with filter** returns only the matching rows, or `[]` when none match<br>• **Select random** returns one existing row, or `[]` for an empty table<br><br>Runs against a temporary `test_user_crud` table that is created and dropped for each test ([conftest.py](tests/pgdb/conftest.py)), so the real `users` table is never touched. |
+| [tests/kfk/helper_fn/test_msg_de_serialize.py](tests/kfk/helper_fn/test_msg_de_serialize.py) | Unit | Nothing | Converting Kafka messages between dict and bytes:<br>• **Encode** returns valid JSON bytes, escapes non-ASCII text, and raises `TypeError` for values that are not JSON-serializable<br>• **Decode** reads simple and nested Debezium-style payloads and UTF-8 text<br>• **Decode** raises an error for invalid JSON, invalid UTF-8 and `None` (a Kafka tombstone message)<br>• **Round trip:** decoding an encoded dict gives back the same dict |
+| [tests/kfk/helper_fn/test_msg_ts_convert.py](tests/kfk/helper_fn/test_msg_ts_convert.py) | Unit | Nothing | Converting Debezium dates and timestamps back to strings:<br>• `days_to_date`: days since epoch → `YYYY-MM-DD`, including negative days and a leap day; raises `OverflowError` when out of range<br>• `micros_to_datetime`: microseconds since epoch → UTC datetime with exactly 6 fraction digits and no time zone suffix<br>• `epoch_ms_to_taipei_datetime`: milliseconds since epoch → Taipei time (UTC+8) with no time zone suffix, including a value that crosses midnight |
+| [tests/kfk/integration/test_kafka_to_bq.py](tests/kfk/integration/test_kafka_to_bq.py) | End-to-end | Full stack, running docker, debezium, Kafka consumer, BigQuery | Makes a change in Postgres `users`, then queries `users_silver_it` every 5 s (up to 120 s) until the change appears:<br>• **Insert:** exactly one row appears, `birth_date` is a DATE, `joined_at` and `created_at` are DATETIMEs, and `deleted_at` is `NULL`<br>• **Delete:** the row is kept, and `deleted_at` is set to a DATETIME (soft delete)<br>• **Update:** `name`, `email` and `membership` have the new values, and `deleted_at` is still `NULL` |
 
 Running the tests:
 
 ```bash
-# Unit tests only (no services needed)
-uv run pytest tests/kfk/helper_fn -v
-
 # Postgres CRUD tests (Postgres container must be running)
 uv run pytest tests/pgdb -v
 
-# End-to-end tests: start the consumer against the *_it tables first
-BQ_TABLE_SUFFIX="_it" uv run python -m src.kfk.consumer        # terminal 1
-BQ_TABLE_SUFFIX="_it" uv run pytest tests/kfk/integration -v -s # terminal 2
+# Unit tests only (no services needed)
+uv run pytest tests/kfk/helper_fn -v
 
-# A single test
-BQ_TABLE_SUFFIX="_it" uv run pytest tests/kfk/integration/test_kafka_to_bq.py::test_delete_data_from_table -v -s
+# End-to-end tests: start the consumer against the *_it tables first
+BQ_TABLE_SUFFIX="_it" uv run python -m src.kfk.consumer             # terminal 1
+BQ_TABLE_SUFFIX="_it" uv run pytest tests/kfk/integration -v -s     # terminal 2
 ```
 
 `-v` shows each test name. `-s` shows `print` output.
 
+<br>
+
 ## 4. CI flow
 
-The workflow is defined in [.github/workflows/ci.yml](.github/workflows/ci.yml). It runs on every push to `main`, and it can also be started by hand (`workflow_dispatch`). It is a single `integration-test` job on `ubuntu-latest` with a 30-minute timeout.
+The workflow is defined in [.github/workflows/ci.yml](.github/workflows/ci.yml). 
+
+It runs on every push to `main`, and it can also be started by hand (`workflow_dispatch`).
 
 ```mermaid
 flowchart TD
-    A[Checkout + set up uv] --> B[uv sync --locked]
-    B --> C[Write GCP key from secret]
+    direction TD
+    A[Checkout + set up uv] --> C[Write environment variables from secret]
     C --> D[docker compose up -d]
-    D --> E[Wait for Postgres<br/>pg_isready]
-    E --> F[Wait for Kafka Connect<br/>:8083]
-    F --> G[Run initialize.py<br/>assert connector RUNNING]
-    G --> H[Create topic pg.public.users]
-    H --> I[Start consumer in background<br/>wait for 'start listening']
+    D --> G[Run initialize.py<br/>Debezium connector: RUNNING]
+    G --> H[Create topic pg.public.users] --> I[Start Kafka consumer in background]
     I --> J[pytest tests/pgdb]
     J --> K[pytest tests/kfk]
     K --> L[Print consumer logs<br/>docker logs on failure]
-    L --> M[Tear down: stop consumer,<br/>docker compose down -v, delete key]
 ```
 
-Notes:
-
-- **The CDC topic is created in advance.** The `users` table starts empty, so Debezium has not created `pg.public.users` yet. Without the topic, librdkafka would wait up to 5 minutes before checking again, so CI creates it (3 partitions, replication factor 3) before the consumer starts.
-- **Isolated resources.** CI sets `BQ_TABLE_SUFFIX=_it` and `KAFKA_GROUP_ID=consumer_ci`, so it writes only to test tables and uses its own consumer group.
-- **Cleanup always runs.** The teardown steps use `if: always()`. Containers and volumes are removed, and the GCP key file is deleted.
-
-Repository secrets needed:
-
-| Secret | Description |
-|---|---|
-| `PG_USERNAME` | Postgres user |
-| `PG_PASSWORD` | Postgres password |
-| `PG_DB_NAME` | Postgres database name |
-| `GCP_SA_KEY` | Full JSON of a GCP service account key with BigQuery read/write access to the `kafka_users` dataset |
+<br>
 
 ## 5. Setup
 
 ### Prerequisites
 
 - Docker and Docker Compose
-- Python 3.12 and [uv](https://docs.astral.sh/uv/)
-- A GCP project with BigQuery and a `kafka_users` dataset, plus a service account JSON key that can create tables, load data and run queries in it.
-  The project ID `faker-ecom-project` is hard-coded in [consumer.py](src/kfk/consumer.py) and [test_kafka_to_bq.py](tests/kfk/integration/test_kafka_to_bq.py). Change it there to use your own project.
+- Python 3.12 and `uv`
+- A GCP project with BigQuery and a `kafka_users` dataset, plus a **service account JSON key** that can create tables, load data and run queries in it.
+    - The project ID `faker-ecom-project` is hard-coded in [consumer.py](src/kfk/consumer.py) and [test_kafka_to_bq.py](tests/kfk/integration/test_kafka_to_bq.py). Change it there to use your own project.
 
 ### 1. Install dependencies
 
@@ -211,9 +249,9 @@ docker compose up -d
 |---|---|
 | Kafka brokers | `localhost:9092`, `localhost:9094`, `localhost:9096` |
 | Postgres | `localhost:5435` |
-| Debezium Connect REST API | http://localhost:8083 |
+| Debezium Connect REST API | `localhost:8083` |
 | Kafka UI | http://localhost:8080 |
-| pgAdmin | http://localhost:5050 (login `admin@example.com` / `admin123`) |
+| pgAdmin | http://localhost:5050 |
 
 ### 4. Initialize the table, publication and connector
 
@@ -233,8 +271,6 @@ It should print:
 connector status: RUNNING
 task 0 status: RUNNING
 ```
-
-> `CREATE PUBLICATION` fails if the publication already exists. To run the script again on the same database, drop the publication first or start from fresh volumes (`docker compose down -v`).
 
 ### 5. (Optional) Connect pgAdmin to Postgres
 
@@ -260,7 +296,7 @@ Stop it with `Ctrl+C`. It flushes the remaining batch and commits before it exit
 
 ### 7. Generate changes
 
-Insert, update or delete rows in `users` (with pgAdmin, the CRUD helpers in [src/pgdb/crud/](src/pgdb/crud/), or [cdc_actions.py](src/kfk/cdc_actions.py)). Then check:
+Insert, update or delete rows in `users` postgres table or with [helper_cdc.py](src/kfk/helper_cdc.py)). Then check:
 
 - Kafka UI: new messages on the `pg.public.users` topic.
 - BigQuery: new rows in `users_raw` and the updated state in `users_silver`.
@@ -269,5 +305,6 @@ Insert, update or delete rows in `users` (with pgAdmin, the CRUD helpers in [src
 
 ```bash
 docker compose down        # stop containers, keep data
+# or
 docker compose down -v     # stop containers and delete all volumes
 ```
