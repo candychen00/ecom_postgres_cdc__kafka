@@ -2,7 +2,6 @@
 from sqlalchemy import Table
 
 from src.pgdb.connection import engine
-from src.pgdb.metadata import metadata
 
 
 
@@ -16,7 +15,7 @@ from src.pgdb.metadata import metadata
 # where_clause = users.c.user_id == "ec687d76-cb49-4a50-80a9-be4a63137450"
 
 
-def update_data_in_table(table_name: str, where_clause, new_values):
+def update_data_in_table(metadata, table_name: str, where_clause, new_values):
     table = Table(table_name, metadata, autoload_with=engine)
 
     with engine.begin() as conn:
