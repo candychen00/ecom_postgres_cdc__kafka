@@ -52,7 +52,7 @@ def make_user(user_id):
 
 def setup_user(user_id: str):
     user_data = make_user(user_id)
-    insert_data_to_table(metadata, PG_TABLE_NAME, user_data)
+    insert_data_to_table(PG_TABLE_NAME, user_data)
     
     sql = f"""
     SELECT * FROM `{BQ_TABLE_SILVER}`
@@ -92,7 +92,7 @@ def test_insert_data_to_table():
     user_id = f'user_test_insert_{int(time.time())}'
     user_data = make_user(user_id)
 
-    insert_data_to_table(metadata, PG_TABLE_NAME, user_data)
+    insert_data_to_table(PG_TABLE_NAME, user_data)
 
     sql = f"""
     SELECT * FROM `{BQ_TABLE_SILVER}`
@@ -124,7 +124,7 @@ def test_delete_data_from_table():
     """
     params = [bigquery.ScalarQueryParameter("user_id", "STRING", user_id)]
     
-    delete_data_from_table(metadata, PG_TABLE_NAME, PG_TABLE_OBJ.c.user_id == user_id)
+    delete_data_from_table(PG_TABLE_NAME, PG_TABLE_OBJ.c.user_id == user_id)
 
     deleted_user = wait_for_rows(sql, params, timeout=120, interval=5)
 
@@ -146,7 +146,7 @@ def test_update_data_in_table():
     }
     params = [bigquery.ScalarQueryParameter("user_id", "STRING", user_id)]
 
-    update_data_in_table(metadata, PG_TABLE_NAME, PG_TABLE_OBJ.c.user_id == user_id, new_values)
+    update_data_in_table(PG_TABLE_NAME, PG_TABLE_OBJ.c.user_id == user_id, new_values)
 
     sql = f"""
     SELECT * FROM `{BQ_TABLE_SILVER}`

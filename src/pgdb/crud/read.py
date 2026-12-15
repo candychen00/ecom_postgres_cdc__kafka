@@ -2,12 +2,13 @@
 from sqlalchemy import func, Table
 
 from src.pgdb.connection import engine
+from src.pgdb.metadata import metadata
 
 from pprint import pprint
 
 
 
-def select_all_from_table(metadata, table_name: str):
+def select_all_from_table(table_name: str, metadata = metadata, engine= engine):
     table = Table(table_name, metadata, autoload_with=engine)
 
     with engine.connect() as conn:
@@ -22,7 +23,7 @@ def select_all_from_table(metadata, table_name: str):
 # sample where_clause - can delete
 # users.c.gender == "M"
 
-def select_custom_from_table(metadata, table_name: str, where_clause):
+def select_custom_from_table(table_name: str, where_clause, metadata = metadata, engine= engine):
     table = Table(table_name, metadata, autoload_with=engine)
 
     with engine.connect() as conn:
@@ -34,7 +35,7 @@ def select_custom_from_table(metadata, table_name: str, where_clause):
 
 
 
-def select_random_user(metadata, table_name: str):
+def select_random_user(table_name: str, metadata = metadata, engine= engine):
     table = Table(table_name, metadata, autoload_with=engine)
 
     with engine.connect() as conn:
